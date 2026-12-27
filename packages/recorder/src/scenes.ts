@@ -16,27 +16,35 @@ import * as z from "zod"
  * accessible name, label, text, placeholder or test id. `css` is the escape
  * hatch when nothing semantic names it. `nth` picks one of several matches.
  */
-export const locatorSchema = z
-  .object({
-    role: z.string().optional(),
-    name: z.string().optional(),
-    label: z.string().optional(),
-    text: z.string().optional(),
-    placeholder: z.string().optional(),
-    testId: z.string().optional(),
-    css: z.string().optional(),
-    exact: z.boolean().optional(),
-    nth: z.number().int().nonnegative().optional(),
+const locatorFields = z.object({
+  role: z.string().optional(),
+  name: z.string().optional(),
+  label: z.string().optional(),
+  text: z.string().optional(),
+  placeholder: z.string().optional(),
+  testId: z.string().optional(),
+  css: z.string().optional(),
+  exact: z.boolean().optional(),
+  nth: z.number().int().nonnegative().optional(),
+})
+type LocatorFields = z.infer<typeof locatorFields>
+const namesOneWay = (l: LocatorFields) =>
+  [l.role, l.label, l.text, l.placeholder, l.testId, l.css].filter((v) => v !== undefined)
+    .length === 1
+const ONE_WAY = "give exactly one of role, label, text, placeholder, testId or css"
+const nameHasRole = (l: LocatorFields) => l.name === undefined || l.role !== undefined
+const NAME_ROLE = "name goes with role"
+
+export const locatorSchema = locatorFields
+  .extend({
+    /** Look only inside this element: one row's "Edit" button, a dialog's "Save". */
+    within: locatorFields
+      .refine(namesOneWay, { message: ONE_WAY })
+      .refine(nameHasRole, { message: NAME_ROLE })
+      .optional(),
   })
-  .refine(
-    (l) =>
-      [l.role, l.label, l.text, l.placeholder, l.testId, l.css].filter((v) => v !== undefined)
-        .length === 1,
-    { message: "give exactly one of role, label, text, placeholder, testId or css" },
-  )
-  .refine((l) => l.name === undefined || l.role !== undefined, {
-    message: "name goes with role",
-  })
+  .refine(namesOneWay, { message: ONE_WAY })
+  .refine(nameHasRole, { message: NAME_ROLE })
 export type Locator = z.infer<typeof locatorSchema>
 
 export const MARK_TONES = ["added", "removed", "changed", "note"] as const
@@ -102,6 +110,13 @@ export const sceneSchema = z.object({
   url: z.string().min(1),
   /** This scene's browser size, when it differs from the file's: a phone width for a responsive change. */
   viewport: viewportSchema.optional(),
+  /**
+   * Stop on the head when the app sends the browser somewhere other than
+   * `url` (or a page under it), instead of filming the wrong page.
+   */
+  mustLand: z.boolean().optional(),
+  /** Close what the app puts over the page as it opens: a "what's new", an onboarding tip. */
+  dismissDialogs: z.boolean().optional(),
   steps: z.array(stepSchema).min(1).max(16),
 })
 export type Scene = z.infer<typeof sceneSchema>
@@ -120,6 +135,8 @@ export const scenesFileSchema = z.object({
   viewport: viewportSchema.default({ width: 1280, height: 800 }),
   /** How long a step waits for its element before the scene stops. Raise it for a slow dev server. */
   timeoutMs: z.number().int().min(1_000).max(120_000).default(15_000),
+  /** The longest one scene may take: past it, no further step starts. */
+  sceneTimeoutMs: z.number().int().min(5_000).max(600_000).optional(),
   /**
    * Visit every scene's page once, unrecorded, before recording: a dev server
    * that compiles a page on its first visit then answers in time.

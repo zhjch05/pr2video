@@ -26,6 +26,10 @@
   "bin": {
     "pr2video": "./dist/cli.js"
   },
+  "exports": {
+    "./record.mjs": "./dist/assets/record.mjs",
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist",
     "image",

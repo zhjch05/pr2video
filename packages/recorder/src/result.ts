@@ -24,6 +24,10 @@ export const recordedCheckpointSchema = z.object({
   /** What may put the focus or a mark on the wrong thing (several matches, off-screen). */
   notes: z.array(z.string()).default([]),
   screenshot: z.string(),
+  /** The page's title. */
+  title: z.string().default(""),
+  /** What `--page-script` answered here (a JSON file), when one was given and it ran. */
+  page: z.string().nullable().default(null),
 })
 export type RecordedCheckpoint = z.infer<typeof recordedCheckpointSchema>
 
@@ -44,8 +48,14 @@ export const sceneResultSchema = z.object({
       message: z.string(),
       url: z.string(),
       screenshot: z.string().nullable(),
+      /** The page's accessible outline where it stopped, open dialogs first (a text file). */
+      outline: z.string().nullable().default(null),
+      /** The browser's own error, with its call log. */
+      detail: z.string().default(""),
     })
     .nullable(),
+  /** What the last page load answered (200, 404); null when nothing loaded. */
+  httpStatus: z.number().nullable().default(null),
   events: z.string(),
 })
 export type SceneResult = z.infer<typeof sceneResultSchema>

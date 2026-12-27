@@ -10,6 +10,12 @@
  *   node record.mjs --scenes scenes.json --side head --out <dir> [--only <id,id>] [--rrweb <umd>]
  *   node record.mjs --scenes scenes.json --out <dir> --probe <url> [--role r] [--find <json>]...
  *
+ * For a program that runs the recorder itself:
+ *
+ *   --auth role=<storage state json>   the role is already signed in; its steps are not run
+ *   --page-script <file.js>            an expression evaluated in the page right before each
+ *                                      checkpoint's screenshot; its value is kept as JSON
+ *
  * `--probe` records nothing: it opens one page (signed in as the role) and
  * writes `probe.json` (what each `--find` locator matches, or an outline of the
  * page's headings, controls and fields) and `probe.png`.
@@ -54,6 +60,8 @@ const { values } = parseArgs({
     probe: { type: "string" },
     role: { type: "string" },
     find: { type: "string", multiple: true },
+    auth: { type: "string", multiple: true },
+    "page-script": { type: "string" },
   },
 })
 if (!values.scenes || !values.out) throw new Error("usage: record --scenes <file> --out <dir>")
@@ -65,6 +73,13 @@ const rrwebPath =
 
 const file: ScenesFile = scenesFileSchema.parse(JSON.parse(await readFile(values.scenes, "utf8")))
 const origin = new URL(file.baseUrl).origin
+const pageScript = values["page-script"] ? await readFile(values["page-script"], "utf8") : null
+/** Every context alike: a sandbox's certificate is its own, and a copy button may copy. */
+const CONTEXT = {
+  locale: LOCALE,
+  ignoreHTTPSErrors: true,
+  permissions: ["clipboard-read", "clipboard-write"],
+}
 /**
  * How long a step waits for its element before the scene stops. On the base
  * a scene often stops on purpose, at something the pull request adds: waiting
@@ -115,9 +130,10 @@ function startRecording(appOrigin: string): void {
 
 function describe(spec: LocatorSpec): string {
   const [key, value] = Object.entries(spec).find(
-    ([k]) => !["exact", "nth", "name"].includes(k),
+    ([k]) => !["exact", "nth", "name", "within"].includes(k),
   ) ?? ["?", "?"]
-  return `${key}=${JSON.stringify(value)}${spec.name ? ` name=${JSON.stringify(spec.name)}` : ""}${spec.nth !== undefined ? ` nth=${spec.nth}` : ""}`
+  const inside = spec.within ? ` within ${describe(spec.within)}` : ""
+  return `${key}=${JSON.stringify(value)}${spec.name ? ` name=${JSON.stringify(spec.name)}` : ""}${spec.nth !== undefined ? ` nth=${spec.nth}` : ""}${inside}`
 }
 
 /** One step as a reader would name it: `fill label="Email"`, `goto /settings`. */
@@ -144,7 +160,7 @@ function stepFailure(action: Action, cause: Error): string {
     const cover = /<([^>]{1,120})>[^\n]*intercepts pointer events/.exec(cause.message)?.[1]
     if (cover)
       return `${describeAction(action)}: covered by <${cover}>${within} (a dialog or overlay is in the way: close it in a step, or in the role's sign-in steps)`
-    if (/element is not visible/.test(cause.message))
+    if (/element is not visible|resolved to hidden/.test(cause.message))
       return `${describeAction(action)}: found but never visible${within}`
     return `${describeAction(action)}: not found on the page${within}`
   }
@@ -159,20 +175,21 @@ function locate(page: Page, spec: LocatorSpec): Locator {
 /** Every element the spec matches, before `nth` (or the first) picks one. */
 function locateAll(page: Page, spec: LocatorSpec): Locator {
   const exact = spec.exact
+  const root = spec.within ? locate(page, spec.within) : page
   let found: Locator
   if (spec.role)
-    found = page.getByRole(spec.role as Parameters<Page["getByRole"]>[0], {
+    found = root.getByRole(spec.role as Parameters<Page["getByRole"]>[0], {
       ...(spec.name !== undefined ? { name: spec.name } : {}),
       ...(exact !== undefined ? { exact } : {}),
     })
   else if (spec.label !== undefined)
-    found = page.getByLabel(spec.label, exact !== undefined ? { exact } : {})
+    found = root.getByLabel(spec.label, exact !== undefined ? { exact } : {})
   else if (spec.text !== undefined)
-    found = page.getByText(spec.text, exact !== undefined ? { exact } : {})
+    found = root.getByText(spec.text, exact !== undefined ? { exact } : {})
   else if (spec.placeholder !== undefined)
-    found = page.getByPlaceholder(spec.placeholder, exact !== undefined ? { exact } : {})
-  else if (spec.testId !== undefined) found = page.getByTestId(spec.testId)
-  else found = page.locator(spec.css ?? "html")
+    found = root.getByPlaceholder(spec.placeholder, exact !== undefined ? { exact } : {})
+  else if (spec.testId !== undefined) found = root.getByTestId(spec.testId)
+  else found = root.locator(spec.css ?? "html")
   return found
 }
 
@@ -221,7 +238,10 @@ async function perform(page: Page, action: Action) {
     await page.goto(absolute(action.goto), { waitUntil: "load", timeout: 30_000 })
     await settle(page)
   } else if ("click" in action) {
-    await locate(page, action.click).click({ timeout })
+    const target = locate(page, action.click)
+    await target.waitFor({ state: "visible", timeout })
+    await glideTo(page, target)
+    await target.click({ timeout })
     await settle(page)
   } else if ("hover" in action) await locate(page, action.hover).hover({ timeout })
   else if ("fill" in action) {
@@ -249,6 +269,66 @@ async function perform(page: Page, action: Action) {
     await locate(page, action.waitFor).waitFor({ state: "visible", timeout })
   else if ("wait" in action) await page.waitForTimeout(action.wait)
   else if ("scrollTo" in action) await centre(locate(page, action.scrollTo))
+}
+
+/** Moves the pointer to `target` as a hand would, so the replay shows what is about to be clicked. */
+async function glideTo(page: Page, target: Locator) {
+  await target.scrollIntoViewIfNeeded({ timeout: 2_000 }).catch(() => undefined)
+  const box = await target.boundingBox().catch(() => null)
+  if (!box) return
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 22 })
+  await page.waitForTimeout(110)
+}
+
+const DIALOGS = "[role=dialog]:visible, [role=alertdialog]:visible, dialog[open]:visible"
+
+/**
+ * Closes what an app opens over a page as it loads: Escape first (it changes
+ * nothing), then a button that says it closes. One that stays is filmed.
+ */
+async function dismissDialogs(page: Page) {
+  for (let i = 0; i < 3; i++) {
+    const dialog = page.locator(DIALOGS).first()
+    const became = (state: "visible" | "hidden", timeout: number) =>
+      dialog.waitFor({ state, timeout }).then(
+        () => true,
+        () => false,
+      )
+    if (!(await became("visible", i ? 500 : 1_500))) return
+    await page.keyboard.press("Escape")
+    if (await became("hidden", 1_000)) continue
+    const button = dialog
+      .getByRole("button", {
+        name: /^(got it|close|dismiss|no,? thanks|not now|maybe later|skip|ok(ay)?|×|✕)$/i,
+      })
+      .first()
+    if (!(await button.isVisible())) return
+    await button.click({ timeout: 2_000 }).catch(() => undefined)
+    await became("hidden", 2_000)
+  }
+}
+
+/** Refuses a scene the app sent elsewhere: a sign-in page, a home page, a profile to complete. */
+function checkLanded(page: Page, scene: Scene) {
+  const strip = (url: string) => new URL(url).pathname.replace(/\/+$/, "") || "/"
+  const start = strip(absolute(scene.url))
+  const landed = strip(page.url())
+  if (landed !== start && !landed.startsWith(start === "/" ? "/" : `${start}/`))
+    throw new Error(`the scene starts at ${start}, but the app sent the browser to ${landed}`)
+}
+
+/** What is on the page, as text: open dialogs first, since they cover the rest. */
+async function outlineOf(page: Page): Promise<string> {
+  const read = (target: Locator) => target.ariaSnapshot({ timeout: 2_000 }).catch(() => "")
+  const parts: Array<string> = []
+  const dialogs = page.locator(DIALOGS)
+  for (let i = 0; i < Math.min(await dialogs.count().catch(() => 0), 3); i++) {
+    const text = await read(dialogs.nth(i))
+    if (text) parts.push(`OPEN DIALOG (covers the page):\n${text}`)
+  }
+  const main = page.locator("main").first()
+  parts.push(await read((await main.count().catch(() => 0)) ? main : page.locator("body")))
+  return parts.filter(Boolean).join("\n\n").slice(0, 20_000)
 }
 
 async function centre(target: Locator) {
@@ -338,7 +418,7 @@ class SignInError extends Error {
 
 async function signIn(browser: Browser, role: string): Promise<string> {
   const steps = file.roles[role]?.steps ?? []
-  const context = await browser.newContext({ locale: LOCALE, viewport: file.viewport })
+  const context = await browser.newContext({ ...CONTEXT, viewport: file.viewport })
   const page = await context.newPage()
   try {
     await page.goto(file.baseUrl, { waitUntil: "load", timeout: WARMUP_TIMEOUT_MS })
@@ -389,11 +469,14 @@ async function recordScene(
 ): Promise<SceneResult> {
   const dir = join(out, scene.id)
   await mkdir(dir, { recursive: true })
+  // Left from an earlier recording, these would read as this one's.
+  for (const old of ["stopped.png", "stopped.txt", "console.log"])
+    await rm(join(dir, old), { force: true })
   log(`${scene.id}: recording (${scene.steps.filter(isCheckpoint).length} checkpoint(s))`)
   const storageState = scene.role ? auth.get(scene.role) : undefined
   const viewport = scene.viewport ?? file.viewport
   const context: BrowserContext = await browser.newContext({
-    locale: LOCALE,
+    ...CONTEXT,
     viewport,
     // The app's Content-Security-Policy is for its users, not the recorder:
     // a strict one blocks the worker rrweb pictures canvases with (charts
@@ -412,6 +495,14 @@ async function recordScene(
     page
       .evaluate(() => (window as unknown as { __rrwebFlushNow?: () => void }).__rrwebFlushNow?.())
       .catch(() => undefined)
+  let httpStatus: number | null = null
+  page.on("response", (response) => {
+    if (response.request().isNavigationRequest() && response.frame() === page.mainFrame())
+      httpStatus = response.status()
+  })
+  const consoleLines: Array<string> = []
+  page.on("console", (message) => consoleLines.push(`[${message.type()}] ${message.text()}`))
+  page.on("pageerror", (thrown) => consoleLines.push(`[pageerror] ${thrown.message}`))
   const raw: Array<Omit<RecordedCheckpoint, "atMs" | "shotMs"> & { at: number; shot: number }> = []
   let error: SceneResult["error"] = null
   const total = scene.steps.filter(isCheckpoint).length
@@ -419,43 +510,54 @@ async function recordScene(
   // Wall time, for the log: the recording's own length (durationMs) leaves
   // out a wait on a page that did not change, such as a base's 404.
   const began = Date.now()
+  /** Where it stopped, with the page as it was: a picture and its outline. */
+  const stopped = async (step: number, message: string, cause: Error) => {
+    const screenshot = await page
+      .screenshot({ path: join(dir, "stopped.png") })
+      .then(() => "stopped.png")
+      .catch(() => null)
+    const outline = await outlineOf(page).catch(() => "")
+    if (outline) await writeFile(join(dir, "stopped.txt"), outline)
+    return {
+      step,
+      message,
+      url: page.url(),
+      screenshot,
+      outline: outline ? "stopped.txt" : null,
+      detail: cause.message.slice(0, 4_000),
+    }
+  }
   try {
+    await page.mouse.move(24, 24)
     await page.goto(absolute(scene.url), { waitUntil: "load", timeout: 30_000 })
     await settle(page)
+    if (scene.mustLand && side === "head") checkLanded(page, scene)
+    if (scene.dismissDialogs) await dismissDialogs(page)
     await page.waitForTimeout(STEP_PAUSE_MS)
     for (const [i, step] of scene.steps.entries()) {
       try {
+        if (file.sceneTimeoutMs && Date.now() - began > file.sceneTimeoutMs)
+          throw new Error(`the scene ran longer than ${file.sceneTimeoutMs / 1000}s`)
         if (isCheckpoint(step)) raw.push(await checkpoint(page, scene, step, flush))
         else {
           await perform(page, step)
           await page.waitForTimeout(STEP_PAUSE_MS)
         }
       } catch (cause) {
-        const shot = join(dir, "stopped.png")
-        const saved = await page
-          .screenshot({ path: shot })
-          .then(() => "stopped.png")
-          .catch(() => null)
-        error = {
-          step: i,
-          message: isCheckpoint(step)
+        error = await stopped(
+          i,
+          isCheckpoint(step)
             ? ((cause as Error).message.split("\n")[0] ?? "failed")
             : stepFailure(step, cause as Error),
-          url: page.url(),
-          screenshot: saved,
-        }
+          cause as Error,
+        )
         log(`${scene.id}: stopped at step ${i + 1}: ${error.message}`)
         break
       }
     }
     await page.waitForTimeout(AFTER_SHOT_MS)
   } catch (cause) {
-    error = {
-      step: -1,
-      message: (cause as Error).message.split("\n")[0] ?? "failed",
-      url: page.url(),
-      screenshot: null,
-    }
+    error = await stopped(-1, (cause as Error).message.split("\n")[0] ?? "failed", cause as Error)
     log(`${scene.id}: could not open ${scene.url}: ${error.message}`)
   }
   await flush()
@@ -467,6 +569,8 @@ async function recordScene(
   const start = events[0]?.timestamp ?? Date.now()
   const end = events.at(-1)?.timestamp ?? start
   await writeFile(join(dir, "events.json"), json)
+  if (consoleLines.length)
+    await writeFile(join(dir, "console.log"), consoleLines.join("\n").slice(0, 500_000))
   const checkpoints = raw.map(({ at, shot, ...rest }) => ({
     ...rest,
     atMs: Math.max(0, at - start),
@@ -480,6 +584,7 @@ async function recordScene(
     durationMs: end - start,
     checkpoints,
     error,
+    httpStatus,
     events: "events.json",
   }
   await writeFile(join(dir, "result.json"), `${JSON.stringify(result, null, 2)}\n`)
@@ -578,6 +683,17 @@ async function checkpoint(
       `checkpoint ${step.checkpoint}: none of its marks are on the page (${missing.join("; ")}) at ${page.url()}: is it the right page?`,
     )
   await flush()
+  let answered: string | null = null
+  if (pageScript) {
+    const value = await page.evaluate(pageScript).catch((cause: Error) => {
+      log(`${scene.id} ${step.checkpoint}: page script: ${cause.message.split("\n")[0]}`)
+      return undefined
+    })
+    if (value !== undefined) {
+      answered = `${step.checkpoint}.page.json`
+      await writeFile(join(out, scene.id, answered), JSON.stringify(value))
+    }
+  }
   const shot = Date.now()
   const screenshot = `${step.checkpoint}.png`
   await page.screenshot({ path: join(out, scene.id, screenshot) })
@@ -592,6 +708,8 @@ async function checkpoint(
     missing,
     notes,
     screenshot,
+    title: await page.title().catch(() => ""),
+    page: answered,
   }
 }
 
@@ -689,7 +807,7 @@ async function warmUp(browser: Browser, scenes: ReadonlyArray<Scene>, auth: Map<
     seen.add(key)
     const storageState = scene.role ? auth.get(scene.role) : undefined
     const context = await browser.newContext({
-      locale: LOCALE,
+      ...CONTEXT,
       viewport: scene.viewport ?? file.viewport,
       ...(storageState ? { storageState } : {}),
     })
@@ -765,7 +883,7 @@ async function probe(url: string, role: string | undefined, finds: ReadonlyArray
     await mkdir(out, { recursive: true })
     const storageState = role ? await signIn(browser, role) : undefined
     const context = await browser.newContext({
-      locale: LOCALE,
+      ...CONTEXT,
       viewport: file.viewport,
       ...(storageState ? { storageState } : {}),
     })
@@ -839,7 +957,14 @@ try {
   const scenes = file.scenes.filter((s) => !only || only.includes(s.id))
   const auth = new Map<string, string>()
   try {
-    for (const role of new Set(scenes.flatMap((s) => (s.role ? [s.role] : []))))
+    for (const given of values.auth ?? []) {
+      const at = given.indexOf("=")
+      if (at < 1) throw new Error(`--auth is role=<storage state file>, not ${given}`)
+      auth.set(given.slice(0, at), given.slice(at + 1))
+    }
+    for (const role of new Set(
+      scenes.flatMap((s) => (s.role && !auth.has(s.role) ? [s.role] : [])),
+    ))
       auth.set(role, await signIn(browser, role))
   } catch (error) {
     const screenshot = error instanceof SignInError ? error.screenshot : null

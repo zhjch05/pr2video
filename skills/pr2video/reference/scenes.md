@@ -65,10 +65,23 @@ production build. A failed sign-in leaves `recordings/<side>/.auth-<role>-stoppe
 `uncheck`, `press` (a key, optionally `on` an element), `waitFor`, `wait` (ms, at most 10000),
 `scrollTo`.
 
+## Opening the page
+
+Two optional switches on a scene, both about its first page:
+
+- `mustLand: true` stops the scene on the head when the app sends the browser away from `url` (to a
+  sign-in or home page), instead of filming the wrong page.
+- `dismissDialogs: true` closes what the app opens over the page as it loads (a "what's new", an
+  onboarding tip). Leave it out when that dialog is what the scene is about.
+
+A scene that stops also leaves `stopped.txt`, the page's headings and controls as text: read it
+before the screenshot.
+
 ## Locators
 
 Exactly one of: `role` (+ optional `name`), `label`, `text`, `placeholder`, `testId`, `css`. Add
-`exact: true` for an exact name or text, and `nth` to pick one of several. Without `exact`, `name`
+`exact: true` for an exact name or text, `nth` to pick one of several, and `within` (another locator)
+to look inside one element: `{ role: "button", name: "Edit", within: { role: "row", name: "Ada" } }`. Without `exact`, `name`
 and `text` match a part: `{ role: "button", name: "Avery Chen" }` also matches "Avery Chen's org",
 and the first match on the page wins (`record` prints a note when a locator matched several). Prefer role and name, as
 a person would describe it; read the component's code for the accessible name. Use `css` only when
